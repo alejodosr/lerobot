@@ -106,6 +106,10 @@ class EvalConfig:
     recording_repo_id: str | None = None
     # Whether the pushed recording repositories should be private.
     recording_private: bool = False
+    # `process_isolated` runs environments in a subprocess with GPU access disabled (CUDA_VISIBLE_DEVICES=""
+    # and MUJOCO_GL=osmesa). This prevents the PyTorch CUDA context and the EGL rendering context from
+    # competing for limited GPU memory, enabling evaluation on GPUs with <=8 GB VRAM.
+    process_isolated: bool = False
 
     def __post_init__(self) -> None:
         if self.recording_repo_id is not None and not self.recording:

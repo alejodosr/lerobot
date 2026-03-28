@@ -487,6 +487,9 @@ def eval_policy(
         n_to_render_now = min(max_episodes_rendered - n_episodes_rendered, env.num_envs)
         if isinstance(env, gym.vector.SyncVectorEnv):
             ep_frames.append(np.stack([env.envs[i].render() for i in range(n_to_render_now)]))  # noqa: B023
+        elif hasattr(env, "envs"):
+            # Process-isolated proxy envs: render only the needed frames (O(1) IPC per frame).
+            ep_frames.append(np.stack([env.envs[i].render() for i in range(n_to_render_now)]))  # noqa: B023
         elif hasattr(env, "call"):
             # Here we must render all frames and discard any we don't need.
             # Covers AsyncVectorEnv and _LazyAsyncVectorEnv (which wraps one).
@@ -750,12 +753,26 @@ def eval_main(cfg: EvalPipelineConfig):
     logging.info(colored("Output dir:", "yellow", attrs=["bold"]) + f" {cfg.output_dir}")
 
     logging.info(f"Making environment (batch_size={cfg.eval.batch_size}, async={cfg.eval.use_async_envs}).")
-    envs = make_env(
-        cfg.env,
-        n_envs=cfg.eval.batch_size,
-        use_async_envs=cfg.eval.use_async_envs,
-        trust_remote_code=cfg.trust_remote_code,
-    )
+    if cfg.eval.process_isolated:
+        from lerobot.envs.process_isolated import make_env_in_subprocess
+
+        logging.info(
+            "Process-isolated mode: environments will run in a subprocess with GPU disabled "
+            "(CUDA_VISIBLE_DEVICES='', MUJOCO_GL=osmesa)."
+        )
+        envs = make_env_in_subprocess(
+            cfg.env,
+            n_envs=cfg.eval.batch_size,
+            use_async_envs=cfg.eval.use_async_envs,
+            trust_remote_code=cfg.trust_remote_code,
+        )
+    else:
+        envs = make_env(
+            cfg.env,
+            n_envs=cfg.eval.batch_size,
+            use_async_envs=cfg.eval.use_async_envs,
+            trust_remote_code=cfg.trust_remote_code,
+        )
 
     logging.info("Making policy.")
 
@@ -813,7 +830,12 @@ def eval_main(cfg: EvalPipelineConfig):
             logger.info(f"\nAggregated Metrics for {task_group}:")
             logger.info(task_group_info)
     # Close all vec envs
-    close_envs(envs)
+    if cfg.eval.process_isolated:
+        from lerobot.envs.process_isolated import close_process_isolated_envs
+
+        close_process_isolated_envs(envs)
+    else:
+        close_envs(envs)
 
     # Save info
     with open(Path(cfg.output_dir) / "eval_info.json", "w") as f:
