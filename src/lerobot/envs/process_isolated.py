@@ -194,12 +194,17 @@ def _collect_env_metadata(vec_env: gym.vector.VectorEnv) -> dict[str, Any]:
     has_task = False
     task_descriptions: list[str] = []
 
-    if isinstance(vec_env, gym.vector.SyncVectorEnv) and hasattr(vec_env.envs[0], "task_description"):
+    # Use call() rather than direct .envs access so this works with SyncVectorEnv,
+    # AsyncVectorEnv and _LazyAsyncVectorEnv alike.
+    try:
+        task_descriptions = [str(t) for t in vec_env.call("task_description")]
         has_task_description = True
-        task_descriptions = [str(e.task_description) for e in vec_env.envs]
-    elif isinstance(vec_env, gym.vector.SyncVectorEnv) and hasattr(vec_env.envs[0], "task"):
-        has_task = True
-        task_descriptions = [str(e.task) for e in vec_env.envs]
+    except Exception:
+        try:
+            task_descriptions = [str(t) for t in vec_env.call("task")]
+            has_task = True
+        except Exception:
+            task_descriptions = []
 
     try:
         max_episode_steps = vec_env.call("_max_episode_steps")[0] if vec_env.num_envs > 0 else 0
@@ -234,7 +239,10 @@ def _serve_requests(conn: Connection, envs: dict[str, dict[int, gym.vector.Vecto
 
         try:
             if cmd == "reset":
-                obs, info = vec_env.reset(seed=payload.get("seed"))
+                reset_kwargs: dict[str, Any] = {"seed": payload.get("seed")}
+                if payload.get("options") is not None:
+                    reset_kwargs["options"] = payload["options"]
+                obs, info = vec_env.reset(**reset_kwargs)
                 conn.send(("ok", (obs, info)))
 
             elif cmd == "step":
@@ -244,6 +252,12 @@ def _serve_requests(conn: Connection, envs: dict[str, dict[int, gym.vector.Vecto
             elif cmd == "call":
                 result = vec_env.call(payload["method"])
                 # Convert tuples to lists for consistency.
+                if isinstance(result, tuple):
+                    result = list(result)
+                conn.send(("ok", result))
+
+            elif cmd == "get_attr":
+                result = vec_env.get_attr(payload["name"])
                 if isinstance(result, tuple):
                     result = list(result)
                 conn.send(("ok", result))
@@ -363,27 +377,52 @@ class EnvProxy:
 
     # ── VectorEnv interface ──────────────────────────────────────────────
 
-    def reset(self, seed: list[int] | range | None = None) -> tuple[dict, dict]:
+    def reset(
+        self, seed: list[int] | range | None = None, options: dict | None = None
+    ) -> tuple[dict, dict]:
         kwargs: dict[str, Any] = {"suite": self._suite, "task_id": self._task_id}
         if seed is not None:
             kwargs["seed"] = list(seed) if isinstance(seed, range) else seed
+        if options is not None:
+            kwargs["options"] = options
         return self._send_recv(("reset", kwargs))
 
     def step(self, action: np.ndarray) -> tuple[dict, np.ndarray, np.ndarray, np.ndarray, dict]:
         return self._send_recv(("step", {"suite": self._suite, "task_id": self._task_id, "action": action}))
 
     def call(self, method_name: str) -> Any:
-        # Fast path: avoid IPC for known cached values.
+        # Fast path: avoid IPC for known cached values. Raise AttributeError when the
+        # underlying envs lack the attribute, mirroring VectorEnv.call semantics so the
+        # caller's fallback chain (task_description -> task -> "") still works.
         if method_name == "_max_episode_steps":
             return [self._max_episode_steps] * self.num_envs
         if method_name == "task_description":
+            if not self._has_task_description:
+                raise AttributeError("task_description")
             return list(self._task_descriptions)
         if method_name == "task":
+            if not (self._has_task or self._has_task_description):
+                raise AttributeError("task")
             return list(self._task_descriptions)
 
         return self._send_recv(
             ("call", {"suite": self._suite, "task_id": self._task_id, "method": method_name})
         )
+
+    def get_attr(self, name: str) -> Any:
+        # Fast path: serve cached attributes without IPC (mirrors `call`).
+        if name == "_max_episode_steps":
+            return [self._max_episode_steps] * self.num_envs
+        if name == "task_description":
+            if not self._has_task_description:
+                raise AttributeError("task_description")
+            return list(self._task_descriptions)
+        if name == "task":
+            if not (self._has_task or self._has_task_description):
+                raise AttributeError("task")
+            return list(self._task_descriptions)
+
+        return self._send_recv(("get_attr", {"suite": self._suite, "task_id": self._task_id, "name": name}))
 
     def close(self) -> None:
         with contextlib.suppress(EOFError, BrokenPipeError, OSError, RuntimeError):
